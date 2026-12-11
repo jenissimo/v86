@@ -421,6 +421,12 @@ pub unsafe fn try_dispatch(function_id: i32) -> bool {
         84 => handle_memmove(),
         85 => handle_memchr(),
         86 => handle_tls_set_value(),
+        87 => handle_d3dx_math(87),
+        88 => handle_d3dx_math(88),
+        89 => handle_d3dx_math(89),
+        90 => handle_d3dx_math(90),
+        95 => handle_d3dx_math(95),
+        96 => handle_d3dx_math(96),
 
         // ── Handler-id band 128..=255: Guarded Inner-Loop HLE engine kernels,
         //    kept in a distinct range from the
@@ -2656,5 +2662,118 @@ unsafe fn handle_memchr() -> bool {
         },
         None => false,
     }
+}
+
+
+// D3DX leaves operate only on resident plain guest RAM. The JavaScript import
+// handles every decline, including non-finite values and cold pages.
+#[no_mangle]
+pub extern "C" fn get_d3dx_math_abi() -> u32 { 1 }
+
+#[inline]
+unsafe fn read_d3dx_float(base: u32, index: usize) -> f64 {
+    memory::mem8.add(base as usize + index * 4).cast::<f32>().read_unaligned() as f64
+}
+
+#[inline]
+unsafe fn transform_axis(x: f64, y: f64, z: f64, base: u32, col: usize) -> f64 {
+    x * read_d3dx_float(base, col) + y * read_d3dx_float(base, col + 4) + z * read_d3dx_float(base, col + 8)
+}
+
+#[inline]
+fn d3dx_hypot<const N: usize>(values: [f64; N]) -> f64 {
+    let max = values.iter().map(|n| n.abs()).fold(0.0, f64::max);
+    if max == 0.0 { return 0.0; }
+    let mut sum = 0.0;
+    let mut compensation = 0.0;
+    for n in values {
+        let scaled = n / max;
+        let term = scaled * scaled - compensation;
+        let next = sum + term;
+        compensation = (next - sum) - term;
+        sum = next;
+    }
+    sum.sqrt() * max
+}
+
+#[inline]
+unsafe fn rotation_from_quaternion(q: u32) -> [f32; 16] {
+    let [x, y, z, w] = [0, 1, 2, 3].map(|i| read_d3dx_float(q, i));
+    [
+        (1.0 - 2.0*y*y - 2.0*z*z) as f32, (2.0*x*y + 2.0*z*w) as f32, (2.0*x*z - 2.0*y*w) as f32, 0.0,
+        (2.0*x*y - 2.0*z*w) as f32, (1.0 - 2.0*x*x - 2.0*z*z) as f32, (2.0*y*z + 2.0*x*w) as f32, 0.0,
+        (2.0*x*z + 2.0*y*w) as f32, (2.0*y*z - 2.0*x*w) as f32, (1.0 - 2.0*x*x - 2.0*y*y) as f32, 0.0,
+        0.0, 0.0, 0.0, 1.0,
+    ]
+}
+
+unsafe fn handle_d3dx_math(op: u8) -> bool {
+    use super::bulk_memory::resident_span;
+    let stack = (read_reg32(ESP) as u32).wrapping_add(4);
+    let has_matrix = matches!(op, 87 | 88 | 90);
+    let stack_len = if has_matrix { 12 } else { 8 };
+    if !resident_span(stack, stack_len, false) {
+        return false;
+    }
+    let args = memory::mem8.add(stack as usize).cast::<u32>();
+    let out = args.read_unaligned();
+    let lhs = args.add(1).read_unaligned();
+    let rhs = if has_matrix { args.add(2).read_unaligned() } else { 0 };
+    let (input_lanes, output_lanes) = match op {
+        90 => (16,16),
+        95 => (4,4),
+        96 => (4,16),
+        _ => (3,3),
+    };
+    if !resident_span(out, output_lanes * 4, true) || !resident_span(lhs, input_lanes * 4, false)
+        || has_matrix && !resident_span(rhs, 64, false) { return false; }
+    if (0..input_lanes as usize).any(|i| !read_d3dx_float(lhs, i).is_finite())
+        || has_matrix && (0..16).any(|i| !read_d3dx_float(rhs, i).is_finite()) {
+        // Preserve the JS path for NaNs and infinities.
+        return false;
+    }
+
+    let mut result = [0f32; 16];
+    let x = read_d3dx_float(lhs, 0);
+    let y = read_d3dx_float(lhs, 1);
+    let z = read_d3dx_float(lhs, 2);
+    match op {
+        87 => {
+            let w = transform_axis(x, y, z, rhs, 3) + read_d3dx_float(rhs, 15);
+            if w == 0.0 { write_reg32(EAX, 0); return true; }
+            for c in 0..3 { result[c] = ((transform_axis(x, y, z, rhs, c) + read_d3dx_float(rhs, 12 + c)) / w) as f32; }
+        }
+        88 => for c in 0..3 { result[c] = transform_axis(x, y, z, rhs, c) as f32; },
+        89 => {
+            let length = d3dx_hypot([x,y,z]);
+            if length == 0.0 { write_reg32(EAX, 0); return true; }
+            result[0] = (x / length) as f32;
+            result[1] = (y / length) as f32;
+            result[2] = (z / length) as f32;
+        }
+        90 => for row in (0..16).step_by(4) {
+            let x = read_d3dx_float(lhs, row);
+            let y = read_d3dx_float(lhs, row + 1);
+            let z = read_d3dx_float(lhs, row + 2);
+            let w = read_d3dx_float(lhs, row + 3);
+            for c in 0..4 {
+                result[row + c] = (((0.0 + x * read_d3dx_float(rhs, c)) + y * read_d3dx_float(rhs, c + 4))
+                    + z * read_d3dx_float(rhs, c + 8) + w * read_d3dx_float(rhs, c + 12)) as f32;
+            }
+        },
+        95 => {
+            let w = read_d3dx_float(lhs, 3);
+            let length = d3dx_hypot([x,y,z,w]);
+            if length == 0.0 { write_reg32(EAX, 0); return true; }
+            for (idx, value) in [x,y,z,w].into_iter().enumerate() {
+                result[idx] = (value / length) as f32;
+            }
+        },
+        96 => result = rotation_from_quaternion(lhs),
+        _ => return false,
+    }
+    std::ptr::copy_nonoverlapping(result.as_ptr().cast::<u8>(), memory::mem8.add(out as usize), output_lanes as usize * 4);
+    write_reg32(EAX, out as i32);
+    true
 }
 
